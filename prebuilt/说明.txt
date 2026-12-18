@@ -1,0 +1,234 @@
+﻿v20.10 实测（Win10 19045，v20.10 版 DLL）：
+     · 10 段全部 [P] 占位符全部还原 N/N，一次退路未走（未多花额度）
+     · 要激活 API，请在包含 <addin.h> 之前定义 UNICODE 和/或 _UNICODE
+     · job done ok=10/10 用时 3438 ms；缓存二轮 0 ms
+
+v20.10：令牌换 [[P1]]、还原后补空格。
+     · 实测: "[[1]] message macros" 被引擎当成列表编号 -> "1. 职能", 方括号被吃掉
+       令牌加字母变 [[P1]] 就不像编号了; 还原时 P 可有可无([[P1]]/[[1]]/[[ 1 ]] 全认)
+     · 引擎会把令牌两侧空格吃掉 -> "要激活API"、"包含<addin.h>之前"
+       还原时若外侧是汉字、内侧是可见 ASCII(0x21-0x7E), 补一个空格
+     · 首次实机 10 段里 9 段还原成功, 1 段走"丢弃保护重翻"退路
+     · 体积 x64 737,792 / x86 771,584
+
+v20.9：代码标识符占位符保护。
+     · <addin.h> 之类会被机翻挪到句尾; 送翻前换成纯 ASCII 的 [[1]] [[2]],
+       回来按容错规则还原(容忍 "[ [ 1 ] ]" 这种带空格写法)
+     · 识别规则: 含 _ / 尖括号组 / 文件名(x.h) / 全大写(API DLL IDE) /
+       大小写+数字混排(TLSv1.2 Win10 0x7E04); add-in、Pelles 这类普通词不碰
+     · 有一处没回来: 这一段丢掉保护重翻一次; 连续失败 3 次整个进程关掉保护
+     · 缓存格式升 v2: dc_load 见到 v1 直接删文件重建(旧译文是挪位版, 会掩盖修复)
+     · 新日志前缀 [P], 体积 x64 737,280 / x86 771,072 (各 +3,072)
+
+v20.8：修缓存读回 CRLF 错位(命中后每段多 4 字、末尾掉一个字)。
+     · dc_append() 写 "\r\n" 收尾, dc_load() 却只 fgetc 跳一个字节 ->
+       译文的 '\n' 被当成第一个字节, 末尾最后一个字节被挤掉 -> 解码补替换符,
+       esc_html 把 '\n' 变 "<br>"(4 字符), 净效果 +4 (末尾是 ASCII 时 +3)
+     · 页面上: 缓存命中的译文开头多一行, 末尾少一个字
+     · 新增 skip_eol(): 吃到 '\n' 为止, 两处分隔都改用它
+     · 盘上文件是好的, 不用删缓存
+     · 体积不变 x64 734,208 / x86 768,000
+     · Win7 x64 实测: 两轮 [A] seg 字数逐段一致(40/64/24/55/5/7/13/29/42/16)
+     · Win10 19045 实测: Mode=0 自动升 3, 握手 484ms, 10/10 用时 3562ms(同一条代码路径)
+
+v20.7：命中缓存不再重复追加（缓存文件只增有用的行）。
+     · 日志已确认缓存生效(0 网络请求), 但 par_seg() 里 tr_text() 成功就 dc_append(),
+       而"成功"包含命中缓存 —— 同段每翻一次多一条重复记录(10 -> 20 -> 30 条)
+     · 新增 cache_has(src,dst,in)(cache_get_copy 取 4 字符, 只问在不在)
+     · par_seg() / 串行兜底路径: 先查, 命中则不追加
+     · 并发下两线程同翻一段仍会各写一条(同秒内重复), 不加锁, 忽略
+     · 日志改为"最多 3 条连接, 共 N 段(命中缓存的段不会建连接)"
+     · 体积不变 x64 734,208 / x86 768,000
+
+v20.6：缓存表头只写一次。
+     · dc_append() 里 "ab" 打开后 ftell 返回 0, 每追加一条都当局"新文件",
+       表头被写 10 遍(日志 10 个"新建缓存文件"); 改成 fseek(SEEK_END) 再 ftell
+     · 删掉并行后没人用的 cache_get()(-Wall 干净)
+     · 旧缓存文件不用删, 重复表头会被 dc_load 跳过
+
+v20.5：修 %XX 路径 —— 磁盘缓存之前一直没写成功。
+     · IHTMLDocument2 给的 URL 是转义过的, 目录名带空格就成了 "%20(1)",
+       chm_from_url() 原样当路径用 -> 写不存在目录 -> "缓存文件写不开(目录只读?)"
+       其实不是只读; 结果每本书每次都是"第一次翻这本书"
+     · 新增 pct_decode_w(): 宽转 UTF-8 -> 按字节解 %XX -> 转回宽串(中文名是 %E4%B8%AD
+       这种 UTF-8 转义, 必须按字节解), 顺手把 / 换成 \
+     · job done 行加"用时 N ms", 方便 A/B
+     · 体积 ChmTransDll64.dll 734,208 / ChmTransDll32.dll 768,000
+
+v20.4：3 条连接并行翻译（撞限流自动降串行）。
+     · 3 个工作线程共享游标取段; 连接池 3 槽, 每线程一条连接一直复用
+     · 磁盘缓存追加、内存缓存读取都加了锁(读取改成锁内拷贝, 不再外传指针)
+     · 任一线程遇 HTTP 429 / MYMEMORY WARNING 即置限流标志, 其余线程干完手头
+       这段就停; 主线程把余下段改成串行, 每段间隔 400ms, 日志写明降级
+     · 体积 ChmTransDll64.dll 734,208 / ChmTransDll32.dll 768,000
+
+v20.3：Win7 跑通后的三处小修。
+     · 日志句柄常驻: 一行日志从 5 个系统调用降到 1 个 WriteFile(翻 300 段省几秒,
+       且不再拖慢翻译线程); DLL 脱离时 log_close() 收句柄; 512KB 轮转保留
+     · [M] 请求: 那行改全 %ls, 不再出现 "䕇T潃瑮…" 乱码(Pelles C 的 %s 要宽串)
+     · 认 MyMemory 的额度/限流话术(MYMEMORY WARNING / QUERY LENGTH LIMIT /
+       responseStatus:429), 命中就报明确错误, 不再把警告当译文写进页面
+     · 体积 ChmTransDll64.dll 734,208 / ChmTransDll32.dll 768,000
+
+v20.2：mbedTLS 通道三处提速（接口、INI、日志格式全不变）。
+     · 进程级只做一次: CA 链(113 张/189KB)、entropy、ssl_config 共用;
+       每连接各自一个 ctr_drbg(播种时短暂加锁共享熵源), 不让多线程抢 DRBG
+     · 连接复用: 响应按 Content-Length/chunked 收全就停, 同一 host 的空闲连接
+       留 45 秒给下一段直接用; 老连接被服务端关了会自动换新连接重试一次
+     · 会话恢复: 打开 MBEDTLS_SSL_SESSION_TICKETS, 握手后缓存 session,
+       新连接先 set_session; 2.28 没有 session_reused(), 所以日志打"握手耗时"
+     · 新增日志: "复用空闲连接" / "连接已放回池" / "握手耗时 N ms (带票据)" /
+       "累计: 握手 n 次, 会话恢复尝试 n 次, 连接复用 n 次"
+     · 体积 ChmTransDll64.dll 730,112 / ChmTransDll32.dll 765,440
+     · 效果: 300 段文档的握手次数从 300 次降到个位数
+
+v19.4：追加 relay/ChmTransRelay.exe —— Win7 的绕行方案（DLL 本身未改）。
+     · Win7 的 Schannel 只认 TLS1.2 的 RSA/AES-CBC, 不认 ECDSA 证书和
+       ECDHE-GCM/CHACHA20; 日志里 590615(0x90317) 就是握手在选算法/验证书时断的
+     · 转发器在 Win10 上跑: Win7 hh.exe --明文http--> relay --https--> 上游
+     · Win7 的 INI 改成 OnlineUrl=http://<Win10的IP>:8637/get?q={text}&langpair={from}|{to}
+     · 用法/防火墙/验证命令见 relay/说明.txt
+
+v19.3：设置窗图标修复(上一版拿不到也不吭声的问题)。
+     · 上一版只在"已经知道 .chm 路径"时才写 [U] 日志, 也没试宿主 exe, 所以既没图标也没记录
+     · 现在图标来源按四级找, 每一步都写 [U] 日志, 拿不到也写(来源=无):
+       宿主窗口 WM_GETICON -> 宿主窗口类 GCLP_HICON -> .chm 文件图标 -> 宿主 exe(hh.exe)图标
+     · 新增: 注入时就从 hh.exe 命令行解析 .chm 路径, 不再依赖"先点一次翻译",
+       设置窗第一次打开就能用书的图标, 本地缓存也能提前挂上
+     · [U] 一行给出大/小图标句柄、来源、当前认到的 chm 路径
+
+v19.2：设置窗图标跟随宿主。
+     · 设置窗标题栏/Alt+Tab 图标不再是空白: 依次取宿主窗口 WM_GETICON(大/小/小2)、
+       宿主窗口类 GCLP_HICON/GCLP_HICONSM、这本书自己的 .chm 文件图标, 拿到哪个用哪个
+     · 日志 [U] 一行记录图标来自"CHM 文件图标"还是"宿主窗口"
+
+v19.1：设置窗排版修正。
+     · 修"（用 {text} {from} {to} 占位）"和"（每行一条, 如 Authorization: Bearer xxx）"
+       两行提示文字被下行控件压掉一半的问题
+     · 各行间距由 32px 放大到 32px + 提示行独立占位, 窗口 560x510 → 578x545,
+       所有控件按新坐标重排, 提示文字宽度放到 470px 保证单行不出折行
+
+v19：Win7 兼容性诊断 + 日志开关 + 译文本地缓存。
+     · [E] 环境自述: 启动就打印系统版本(含 Win7 判定)、WinHttp\DefaultSecureProtocols
+       注册表值、以及这台机器的 WinHTTP 到底认哪些协议位(TLS1.0/1.1/1.2/1.3 逐个实测)
+     · 协议位按实测结果挑, 不再一股脑试 0x2000(在 Win7 上必返 87), 日志里不再刷噪音
+     · WinINet 通道显式 InternetSetOption(INTERNET_OPTION_SECURE_PROTOCOLS),
+       IE 里勾了 TLS1.2 不一定带进进程默认, 这一步补上
+     · 12175 的错误文字里直接给可执行清单(Win7: KB3140245 + DefaultSecureProtocols=0xA00 + 根证书)
+     · INI 新增 Proxy=host:port, 手填代理优先于系统/IE 的
+     · 设置里新增"输出调试日志"复选框 + 代理输入框; INI 没有 LogOn 时默认勾选(写日志),
+       取消勾选后立刻生效, 下次启动读 INI 决定
+     · 新: 译文落盘缓存, 与 .chm 同目录 <书名>.<目标语言>.chmtrans.txt
+       点"翻译"/"原/译"时先灌本地缓存进内存, 已有的段落不再发网络, 只补缺的;
+       日志 [K] 段记录缓存文件路径、读到几条、命中几条, [T] job done 后面也带"其中 N 段用缓存"
+     · 设置里的"清除缓存"现在同时删掉这本书的 .chmtrans.txt
+
+v18：工具栏加"竖线 + 测试(&Z)"按钮，并补关键日志。
+     · 三个功能按钮后面先插一条分割竖线(BTNS_SEP)，再放"测试(&Z)"(Alt+Z)
+     · 测试按钮图标取 hhctrl.ocx 位图 #512/#513 第 18 号(0 起)＝那个带问号的地球，
+       普通态用 #512 灰度、悬停用 #513 亮色，和其它按钮同一套流程
+     · INI 新增 IconTest=18（想换图标改这个序号即可）
+     · 点测试 → 起临时线程(不卡界面)，拿一句带时间戳的文本
+       "Hello world <tick>" 走完整真实通道跑一遍，然后弹窗给结果：
+         网络通+翻译成功 → 显示译文和耗时
+         请求通但译文空 → 提示返回字段名对不上，改设置里的"返回字段"
+         请求失败 → 显示 WinHTTP/WinINet 错误码和中文解释
+         地址为空 → 直接提示先填接口地址
+     · 日志把自检全程包在 [TEST] 标记里(BEGIN/通道/地址/试译文本/耗时/译文/错误/END)，
+       方便从一大片日志里挑出来看
+     · 修：翻译缓存加临界区(自检线程与翻译线程可能同时读写，避免 free 到别人正在用的串)
+     · 自检不碰 DOM，不改页面，不影响正在进行的翻译
+
+这四个文件是"先试跑"用的临时预编译件
+（MinGW/clang 交叉编译, -O2, 只依赖系统 DLL + UCRT, Win10/11 可直接用），
+不是 Pelles C 的产物。正式版请在本目录上一级跑 build.bat 重新编译覆盖。
+
+v17：12175 的双重病根 —— TLS 位没生效 + WinHTTP 不走 IE 代理。
+     · 87=INVALID_PARAMETER: 上一版一次设 TLS1.2|TLS1.3, Win10 不认识 0x2000 位,
+       整条设置被拒, 协议位从未生效。改为逐级降(1.2+1.3 -> 1.2 -> 1.0/1.1/1.2)
+     · 放宽校验也逐级试(0x3300/0x3100/0x3000/0x1000/0x100), 打印实际生效位
+     · 取 IE 代理(WinHttpGetIEProxyConfigForCurrentUser)并显式用 NAMED_PROXY 再试
+     · 新增 WinINet 通道兜底(读 IE 代理+Schannel), GET/POST 都支持, 可放宽证书
+     · 七级尝试顺序固定编号写日志, 一眼看出哪一级通
+
+v16：12175(ERROR_WINHTTP_SECURE_FAILURE) —— 卡在 TLS/证书。
+     · 请求改三级尝试: 强制TLS1.2+ → 放宽证书校验 → https降级http, 每级都写日志
+     · 挂 WINHTTP_CALLBACK_FLAG_SECURE_FAILURE 回调, 打印 WinHTTP 的失败标志位
+     · 错误码配中文: 12175证书/TLS 12157SSL通道 12007域名 12029被拦 12002超时
+     · 补齐日志: INI路径/配置摘要/接口地址、各标签收集段数、切块与缓存、JSON取值命中
+
+v15：写回崩溃根治 —— DOM 只能在窗口线程上碰。
+     · 0xC0000005 落在 mshtml.dll, tid 就是注入线程: mshtml 是自由线程 marshal,
+       调用在发起线程上直接跑 mshtml 代码, 而文档状态不在那个线程上
+     · 所有 DOM 动作改为 SendMessage(WM_TR_DOM) 给 HH Parent, 由 hh 界面线程执行
+     · 写回前用 parentNode 确认元素还在树上; 标签名在收集阶段就记下
+     · 新增 [Q] 请求 / [R] 响应 / [S] 译文 / [A] 逐段写回日志
+     · logw 加临界区, 两个线程同时写日志不再互相踩
+
+v14：翻译成功后写回页面时进程无声退出 —— 加取证与规避。
+     · 挂 SetUnhandledExceptionFilter, 崩溃前把 异常码/地址/模块+偏移 写进日志
+     · DllMain 的 DLL_PROCESS_DETACH 也记一笔(能写出来=正常退出, 写不出来=崩溃)
+     · dom_apply 改成"写前日志": 每一段先记 tag/插入位置再调 DOM, 死在哪一步一目了然
+     · 表格行/单元格(TD/TH/TR/TBODY/TABLE)改为插到元素内部 beforeEnd, 不再往 TR 里塞 div
+     · 新增 ApplyMode: 1 = 只把译文写日志、不动 DOM, 用来隔离"翻译链路"和"写回 DOM"
+     · 全部 5 个翻译单元从这个版本的源码整体重编译, 不混用旧 obj
+
+v13：取文档改用 RegisterWindowMessage("WM_HTML_GETOBJECT")，这是 mshtml 唯一认的入口。
+
+v12：三个按钮紧跟原生按钮（撤掉 v11 的弹簧右对齐方案，恢复上一版布局）。
+
+v10 变化：图标改用 hhctrl.ocx 的位图 #512(灰度) 做默认态、#513(亮色) 做悬停态，
+  三个按钮分别取第 6/4/7 格(序号 5/3/6)，文字改成 翻译(&T) / 原/译(&R) / 设置(&S)。
+
+v6 变化：图标默认直接从宿主 ToolbarWindow32 的 image list 里取现成索引
+  （12/18/40），零拷贝、尺寸随 DPI、悬停与原生一致；取不到才退回 hhctrl #108 切图。
+
+v5 变化：图标直接取 hhctrl.ocx 位图资源 #108（42 个，洋红色键），
+  「翻译」=第13个、「原/译」=第19个、「设置」=第41个，序号可在 ChmTrans.ini 改。
+  ImageList_AddMasked 追加进宿主 image list，热态/禁用态同步，不破坏原生四个按钮。
+
+v4 变化：按钮不再自建工具条，而是直接插进 CHM 原生 ToolbarWindow32，
+带图标（往 hhctrl 的 HIMAGELIST 里追加，热态/禁用态同步），
+像原生的"隐藏/上一步/主页/选项"一样图标在上、文字在下。
+
+用法:
+  1) 把 ChmTrans.ini 复制到这四个文件所在目录（或从上级目录拷过来）
+  2) 打开 CHM 帮助窗口
+  3) 运行 ChmTransInject.exe
+  4) CHM 顶部导航条右侧出现 [ | 翻译 | 原/译 | 设 ]，并随窗口移动
+日志: 同目录 ChmTransDll.log
+卸载: ChmTransInject.exe -u <PID>
+
+想换成自己的图标（可选）:
+  在 DLL 同目录放 ChmTransIcons.bmp，横向三格，每格尺寸 = 当前工具条图标尺寸
+  （100% DPI 一般 16x16，150% 一般 24x24），白色背景视为透明。
+  没有这个文件时程序用 GDI 自绘「译 / 原 / 设」三个字。
+v20 变化（Mode=3：mbedTLS 直连）：
+  · 新增 tlshttp.c：DNS + 非阻塞 connect + mbedTLS 2.28.8 握手 + 手写 HTTP/1.1 GET，
+    响应剥头 / 解 chunked / 跟 301-308 最多 3 跳；只做 GET，不走代理（日志会提示）。
+  · 新增 tls/mbedtls/：39 个源文件 + 裁剪版 config.h（原版留 config.h.orig），
+    只开 TLS1.2 客户端 + X.509 链校验 + SNI + AES-GCM/CBC + CHACHA20 + RSA/ECDSA/ECDHE。
+  · 新增 cacert_pem.c：内置 Mozilla 根证书包（2026-12-16，113 张，55 块），编译进 DLL；
+    同时支持 <DLL目录>\cacert.pem 运行期追加，换 CA 不用重编。
+  · 新增 pem2c.c：证书包转 C 源工具（换 CA 时重跑）。
+  · 新增 tls/说明.txt：源文件清单、Pelles C 工程设置、证书三级加载、体积与排错。
+  · translate.c 加 net_get() 分发：Mode=3 走 tls_http_get()，Mode=0 保留原七级降级。
+  · config.c 接受 Mode=3；设置窗"翻译通道"下拉框加第三项「在线接口 + mbedTLS 直连」。
+  · 日志新增 [M] 段：Winsock 版本、内置证书张数、TLS 版本与套件名、服务器证书主体、
+    HTTP 状态、正文长度；自检时额外打 mbedTLS 版本与"不受 DefaultSecureProtocols 影响"。
+  · 链接新增 ws2_32.lib；build64/build32.bat 已按 39 个 mbedtls 源文件重写。
+  · 实测 x64 DLL：309,248 -> 747,008 字节（+437 KB）。
+  · 全部源文件加了 UTF-8 BOM，避免 Pelles C 按 ANSI 解释导致中文乱码。
+
+v20.1 变化（Win7 实测通过 + 裁剪）：
+  · Win7 x64 真机首次跑通 Mode=3：TLSv1.2 / TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256，
+    HTTP 200，正文 1773 字节，插入与切回均正常。
+  · tlshttp.c 支持 POST：tls_http_req(url, post, hdr, ...)，带 Content-Length；
+    301/302/303 后降级为 GET，307/308 保留方法与正文；AI 接口也能走 mbedTLS。
+  · 新增开关 KEEP_LEGACY_NET（common.h，默认 0）：=0 时 WinHTTP/WinINet 七级降级、
+    协议位探测、注册表读取整段不编译，同位置给同名 http_do() 转调 tls_http_req()，
+    调用点零改动；config.c 把 Mode=0 自动升为 3。=1 可一键回滚。
+  · mbedTLS config.h 补 MBEDTLS_SSL_KEEP_PEER_CERTIFICATE，日志终于能打出
+    服务器证书主体（2.28 默认不保留对端证书，之前显示 "?"）。
+  · 网络依赖缩减到 ws2_32 + advapi32 两个。
+

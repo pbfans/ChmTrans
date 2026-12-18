@@ -1,0 +1,192 @@
+﻿tls\ —— mbedTLS 直连通道（v20，Mode=3）
+=======================================
+
+目的：把 TLS 从 Windows 的 Schannel 里搬出来，让"连不上服务器"这件事不再由
+操作系统决定。Win7 x64 SP1 / Server 2008R2 上不需要 KB3140245、不需要
+DefaultSecureProtocols、不需要根证书补丁，直接能连 ECDSA + CHACHA20 的站点。
+
+tlshttp.c 自己负责 DNS / TCP / TLS / HTTP 四层，只向系统借两样东西：
+  socket（ws2_32）和 CryptGenRandom（advapi32，mbedTLS 的熵源）。
+
+
+一、目录结构
+------------
+  tls\mbedtls\include\mbedtls\      mbedTLS 2.28.8 头文件
+  tls\mbedtls\include\mbedtls\config.h        本工程裁剪版（不是官方默认！）
+  tls\mbedtls\include\mbedtls\config.h.orig   官方默认，留着对照/回滚
+  tls\mbedtls\library\              39 个 .c + 内部头（common.h / *_internal.h / *_invasive.h）
+  tls\mbedtls\LICENSE               Apache-2.0
+
+  上一级的 tlshttp.c      —— 通道本体
+  上一级的 cacert_pem.c   —— 内置根证书（由 pem2c 生成）
+  上一级的 pem2c.c        —— 证书包转 C 源的小工具
+
+
+二、源文件清单（39 个，缺一个就链接不过）
+----------------------------------------
+  对称/摘要   aes  chacha20  chachapoly  poly1305  gcm  md  sha1  sha256  sha512
+  大数/公钥   bignum  rsa  rsa_internal  ecdh  ecdsa  ecp  ecp_curves
+  编码        asn1parse  asn1write  base64  pem  oid
+  证书        x509  x509_crt  pk  pk_wrap  pkparse
+  杂项        constant_time  cipher  cipher_wrap  platform  platform_util  error
+  随机        entropy  entropy_poll  ctr_drbg
+  TLS         ssl_tls  ssl_msg  ssl_cli  ssl_ciphersuites
+
+  故意不编（编了也白费，还会拖依赖）：
+    net_sockets.c   —— socket 由 tlshttp.c 自己做，不需要 mbedTLS 的 net 抽象
+    timing.c        —— 没开 MBEDTLS_TIMING_C
+    ssl_ticket.c    —— 它是服务端的票据密钥管理(ssl_ticket_setup); 客户端那边
+                       票据的收/发/校验都在 ssl_tls.c 里。会话票据已开(v20.2),
+                       但客户端仍然不需要这个文件
+    x509_crl.c      —— 不查 CRL
+    psa_*.c         —— 没开 MBEDTLS_PSA_CRYPTO_C
+    ssl_srv.c       —— 不做服务端
+    debug.c / version*.c / memory_buffer_alloc.c / aesni.c / padlock.c
+    其余（md5、des、camellia、aria、blowfish、arc4、xtea、ecjpake、hkdf …）都没开
+
+
+三、config.h 为什么要换掉
+------------------------
+官方默认 config.h 会打开 PSA、net、timing、CRL 等一大堆东西，
+牵连出 110 个 .c。这里换成本工程裁剪版，只保留：
+
+  TLS1.2 客户端 + X.509 链校验 + SNI
+  AES-GCM / AES-CBC / CHACHA20-POLY1305
+  RSA / ECDSA / ECDHE（secp256r1 / 384r1 / 521r1）
+  RSA、ECDHE_RSA、ECDHE_ECDSA 三种密钥交换
+  代码里另外显式补了 MBEDTLS_CIPHER_C、MBEDTLS_ASN1_WRITE_C（check_config 要求）
+
+想回滚：把 config.h.orig 复制成 config.h 即可（但那样就要编官方全套源文件）。
+
+
+四、Pelles C 工程设置（IDE 里手动组的工程，照这个填）
+--------------------------------------------------
+  DLL 工程（x64 一份、x86 一份）
+    项目类型          Win32 DLL
+    编译器 → 源      dll.c dom.c ui.c translate.c config.c tlshttp.c cacert_pem.c
+                     + tls\mbedtls\library\ 下那 39 个 .c
+    编译器 → 定义    UNICODE  _UNICODE
+    编译器 → 包含    tls\mbedtls\include        ← 必须有，config.h 在这里
+    ※ 不要定义 MBEDTLS_CONFIG_FILE：config.h 已经在包含路径里，改它就行
+    链接器 → 库      kernel32 user32 gdi32 comctl32 ole32 oleaut32
+                     shlwapi shell32 winhttp wininet advapi32 ws2_32
+    ※ ws2_32 是新增的（tlshttp.c 自己开 socket）
+    ※ 目标文件名别撞车：mbedtls 的 aes.obj / md.obj / oid.obj / platform.obj
+      和本工程可能的同名目标冲突，build*.bat 里统一加 mb_ 前缀
+
+  注入器工程（只一个 inject.c）
+    项目类型          Windows 程序（EXE）
+    链接器 → 入口点   WinMainCRTStartup      ← 代码里是 ANSI 版 WinMain
+
+  源文件带 UTF-8 BOM：这批 .c/.h 都加了 BOM，Pelles C 才不会把中文按 GBK 解释。
+  如果你用别的编辑器另存，注意别把 BOM 丢掉，否则界面和日志里的中文会变乱码。
+
+
+五、根证书怎么嵌进 DLL
+--------------------
+三个层次，优先级从低到高：
+
+  1) 编译进去：cacert_pem.c
+     由 pem2c 把 cacert.pem 转成
+         const int         g_ca_chunk_n;
+         const int         g_ca_chunk_len[];
+         const char *const g_ca_chunk[];
+     每块 <= 3500 字节、切在行边界，避开编译器对单个字符串字面量的长度限制。
+     运行期 tlshttp.c 的 ca_builtin() 把各块 memcpy 成一块连续缓冲，
+     再交给 mbedtls_x509_crt_parse() 一次解析。
+     现在的包是 2026-12-16 抓的 Mozilla 包，113 张根证书，编译后约 +190 KB。
+
+  2) 运行时追加：<DLL 目录>\cacert.pem
+     存在就再解析一遍并叠加到同一份 CA 链上，用于接口换 CA、或单位有自签网关。
+     日志里会出现「[M] 追加外部证书 …」。
+
+  3) 兜底：不加任何证书，握手直接失败，日志里是
+         [M] TLS 握手失败 err=-9984(0x2700) X509 - Certificate verification failed
+     说明缺根证书，不是网络问题。
+
+  ※ 绝对没有「跳过校验」的开关。注入在别人进程里还关证书校验，等于给自己留洞。
+
+  更新证书包：
+     从 https://curl.se/ca/cacert.pem 下载新的 → 覆盖同目录 cacert.pem →
+     用 Pelles C 编出 pem2c.exe（控制台程序，只一个 pem2c.c）→
+         pem2c.exe cacert.pem cacert_pem.c
+     重新编 DLL 即可。
+
+
+六、实测体积与行为
+----------------
+  ChmTransDll64.dll    v19.4  309,248 字节
+                       v20    747,008 字节   （+437 KB，mbedTLS + 根证书）
+                       v20.1  732,672 字节   （裁掉老网络层后再 -14 KB）
+  ChmTransDll32.dll    v19.4  353,792 字节
+                       v20    779,264 字节   （+425 KB）
+                       v20.1  766,976 字节
+                       v20.2  768,000 字节   （加会话票据、去重复开销）
+                       v20.3~v20.7 同上 768,000 字节（只改逻辑，不加源文件）
+  启动开销            v20.2 起只有进程内第一次请求解析 113 张根证书（约 20~60 ms），
+                      之后 CA 链 / 熵源 / ssl_config 全程共用; 同一 host 的连接
+                      45 秒内复用, 不再每段重新握手。
+
+  日志里认这几行就知道走的是哪条通道：
+      [M] Winsock 就绪, 版本 2.2
+      [M] 内置根证书: 113 张, 189471 字节, 55 块
+      [M] TLS 已建立: TLSv1.2 / TLS-ECDHE-ECDSA-WITH-CHACHA20-POLY1305-SHA256
+      [M] 服务器证书主体: CN=api.mymemory.translated.net
+      [M] HTTP 状态 200 / 正文 N 字节 (Content-Length 模式)
+
+  v20.2 新增的几行(判断提速生效没):
+      [M] mbedTLS 全局初始化完成: CA 链/熵源/配置各一份, 之后所有连接共用
+      [M] 复用空闲连接 api.mymemory.translated.net:443 (省掉一次 TCP+TLS 握手)
+      [M] 连接已放回池(空闲 45 秒后丢弃)
+      [M] 带了上次的会话票据, 尝试恢复会话
+      [M] 握手耗时 118 ms (带票据)
+
+  v20.2 的三处改动(只动 tlshttp.c 内部, 接口/日志/INI 全不变):
+      1) CA 链、entropy、ssl_config 进程级一份; 每连接一个 ctr_drbg(播种时短暂加锁)
+      2) keep-alive: 响应按 Content-Length/chunked 收全就停, 连接留在池里给下一段;
+         复用失败(服务端关了空闲连接)自动换新连接重试一次
+      3) 会话恢复: 打开 MBEDTLS_SSL_SESSION_TICKETS, 握手成功后缓存 session,
+         新连接先 set_session 试恢复
+      想关掉连接复用: 把 tlshttp.c 顶部的 KA_IDLE 改成 0 即可(不必改别处)
+
+
+七、Mode=3 的限制（有意为之）
+-------------------------
+  1) GET/POST 都支持（POST 用 Content-Length，不做 chunked 上传）。
+     301/302/303 跳转后按标准改成 GET，307/308 保留原来的方法与正文。
+  2) 不走代理：手填 Proxy 或系统代理都被忽略，直连。日志会写一行提示。
+     需要过代理的话，得给 tlshttp.c 加 CONNECT 隧道，属于另一件事。
+  3) 只认 http:// 和 https://；跳转自己跟，最多 3 次。
+  4) 响应上限 4 MB，超出截断（译文接口一份响应通常 < 20 KB）。
+
+
+八、怎么 A/B
+-----------
+  ChmTrans.ini 里 Mode=0 走原来的七级降级（WinHTTP/WinINet）；
+  Mode=3 走 mbedTLS 直连。设置窗口的"翻译通道"下拉框第三项就是它。
+
+  建议顺序：
+    1) Mode=3 + 点"测试(&Z)" —— 只看 [M] 段，能出 TLS 套件名和 HTTP 200 就算通；
+    2) 通了点"翻译(&T)"，看点"原/译(&R)"回切是否正常；
+    3) 确认没问题再考虑把 Mode=0 那套老代码删掉（现在先留着，当对照组）。
+
+
+九、老网络层怎么裁掉的（KEEP_LEGACY_NET）
+--------------------------------------
+common.h 顶部一个开关：
+
+    #ifndef KEEP_LEGACY_NET
+    #define KEEP_LEGACY_NET 0      ← 0 = 只留 mbedTLS；1 = 保留七级降级
+    #endif
+
+= 0（当前默认）时：
+  · translate.c 里 WinHTTP 三级 + WinINet 三级 + http 降级 + 协议位探测 + 注册表读取，
+    整段被 #if 挡掉，一行代码没删，随时可回滚；
+  · 同位置提供了一个同名的 http_do()，内部转调 tls_http_req()，
+    所以 req_online / req_ai 的调用点、日志格式都不用改；
+  · net_env_report() 换成精简版：只报系统版本 + "网络层=mbedTLS"；
+  · config.c 把 INI 里的 Mode=0 自动升成 3，老配置不会因为缺通道而失效。
+  · AI 那条 POST 现在也走 mbedTLS，等于整个 DLL 只剩 ws2_32 / advapi32 两个网络依赖。
+
+= 1 时：恢复原来的七级降级，和 v19 行为完全一致，用于对照排错。
+两种取值都做过编译验证（x64/x86、-Wall 无警告）。
